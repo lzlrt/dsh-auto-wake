@@ -169,6 +169,24 @@ dsh plugin --profile web add /path/to/dsh-auto-wake
 | 审阅2 | dryRun 被 `in_flight` 误挡 | **排障工具在故障时刻说谎** |
 | 审阅2 | 熔断判定在投递前 | 用户设 N 实际只发 N-1 次，最后一次永不到来 |
 
+## 设置页接口的访问控制
+
+设置页走的是 6 条自定义 HTTP 路由（`/dsh-auto-wake/*`）。用 `webServer.register`
+挂的路由**不经过** DSH 的 Host/Origin 准入，所以本插件在每条路由的入口先调
+`ctx.connection.requestRejection(req)`，与 `dsh-host-open-in-app` 同款写法：
+
+| 情形 | 结果 |
+|---|---|
+| Host 头不在受信范围 | 403（挡 DNS rebinding） |
+| Origin 与 Host 不匹配 | 403（挡跨站 POST） |
+| 无有效浏览器凭据 | 401 |
+| `connection` 服务不可用 | 503，**拒绝全部请求** |
+
+最后一条是刻意的：拿不到 `connection` 说明宿主装配异常，此时宁可让设置页报错，
+也不能让「创建/删除/触发唤醒规则」的接口裸奔在局域网上。
+
+被拒绝时只写状态码、不返回任何业务内容，避免泄露内部状态。
+
 ## 已知限制
 
 - 宿主必须运行才能唤醒；宿主下线期间的唤醒不补发
