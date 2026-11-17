@@ -1254,7 +1254,9 @@ export function apply(ctx, config) {
         return
       }
       try {
-        registerHttpRoutes(host)
+        // 把 webCtx 一起传进去：connection 可能按 scope 解析，
+        // 用 provider 那个 ctx 取到的才是这条装配链上的实例。
+        registerHttpRoutes(host, webCtx)
       } catch (error) {
         logger.warn(`auto-wake: 设置页接口注册失败：${String(error)}`)
       }
@@ -1265,7 +1267,7 @@ export function apply(ctx, config) {
    * 把四个操作挂成 REST 端点。
    * @param {object} host webServer 服务。
    */
-  function registerHttpRoutes(host) {
+  function registerHttpRoutes(host, webCtx) {
     const json = (res, status, payload) => {
       res.writeHead(status, {
         'cache-control': 'no-store',
@@ -1287,13 +1289,61 @@ export function apply(ctx, config) {
       return text.length === 0 ? {} : JSON.parse(text)
     }
 
-    const guard = (handler) => async (req, res) => {
+    /**
+     * 每个路由的统一入口：先过 Connection 的信任检查，再执行业务。
+     *
+     * `webServer.register` 挂的路由**不经过** DSH 的 Host/Origin 准入，
+     * 也就是说它对 DNS rebinding 与跨站请求没有防护，浏览器端登录态也不校验。
+     * 宿主的 `ctx.connection.requestRejection()` 就是给「另一个 Web 路由」
+     * 补上这道闸的入口（`dsh-host-open-in-app` 同款写法）：
+     *   - Host 头不在受信范围 → 403（挡住 DNS rebinding）
+     *   - Origin 与 Host 不匹配 → 403（挡住跨站 POST）
+     *   - 无有效浏览器凭据 → 401
+     *
+     * 拿不到 connection 服务时**拒绝全部请求**，而不是放行 ——
+     * 这种情形说明宿主装配异常，此时宁可让设置页报错，也不能把
+     * 「能创建/删除/触发唤醒规则」的接口裸奔在局域网上。
+     */
+    const fence = (handler) => async (req, res) => {
+      // 取服务：优先 ctx.connection，退而用 ctx.get。
+      let connection
+      try {
+        const scope = webCtx ?? ctx
+        connection = scope.connection ?? scope.get?.('connection')
+          ?? ctx.connection ?? ctx.get?.('connection')
+      } catch {
+        connection = undefined
+      }
+      if (connection === undefined || typeof connection.requestRejection !== 'function') {
+        json(res, 503, { ok: false, code: 'connection_unavailable', message: '宿主 connection 服务不可用，已拒绝该请求' })
+        return
+      }
+      let rejection
+      try {
+        rejection = connection.requestRejection(req)
+      } catch {
+        rejection = 403
+      }
+      if (rejection !== undefined) {
+        // 与宿主一致：只写状态码，不回业务内容，避免泄露内部状态。
+        // 用 writeHead 而不是只赋 statusCode：有的 carrier 只认 writeHead，
+        // 只赋属性会让响应停在 200。
+        if (typeof res.writeHead === 'function') {
+          res.writeHead(rejection, { 'cache-control': 'no-store' })
+        } else {
+          res.statusCode = rejection
+        }
+        res.end()
+        return
+      }
       try {
         await handler(req, res)
       } catch (error) {
         json(res, 500, { ok: false, code: 'internal_error', message: String(error) })
       }
     }
+    // 兼容旧名字：下面所有路由都用 fence 包一层。
+    const guard = fence
 
     // 列表：顺带返回额度/冷却/熔断状态，设置页直接用。
     host.register({
