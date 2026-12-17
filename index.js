@@ -1300,27 +1300,103 @@ export function apply(ctx, config) {
      *   - Origin 与 Host 不匹配 → 403（挡住跨站 POST）
      *   - 无有效浏览器凭据 → 401
      *
-     * 拿不到 connection 服务时**拒绝全部请求**，而不是放行 ——
-     * 这种情形说明宿主装配异常，此时宁可让设置页报错，也不能把
-     * 「能创建/删除/触发唤醒规则」的接口裸奔在局域网上。
+     * 两种宿主分别处理：
+     *   - dsh-go 宿主（`@deepseek-ai/dsh-host-webserver` 的 route-guard 补丁）：
+     *     它在每个具名路由进 handler **之前**已跑过同一套 Connection 准入
+     *     （`dshGoRejectRequest`：Host/Origin + 浏览器 cookie/API 凭据，且在
+     *     Connection 未就绪时等 5s 后 503）。检测到宿主带 `dshGoRouteRejection`
+     *     就直接放行 —— 再自查一遍反而会因为本插件未声明 connection 而恒 503
+     *     （这正是「读取规则失败：宿主 connection 服务不可用」的根因）。
+     *   - 普通宿主：本插件自己用 Connection 守门。拿不到 connection（服务未就绪）
+     *     时只放行本机回环，其余仍拒绝，不把「能改/能触发唤醒」的接口裸奔到局域网。
      */
-    const fence = (handler) => async (req, res) => {
-      // 取服务：优先 ctx.connection，退而用 ctx.get。
-      let connection
+    // 声明对 connection 的依赖：Cordis 下未声明的服务在插件自己的上下文里
+    // 读不到（会抛/取到 undefined），必须用 ctx.inject 的 scope 才合法 ——
+    // dshmarket 用同一套写法（ctx.inject(['connection', ...])）。
+    let gateCtx
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['connection'], (connectionCtx) => {
+        gateCtx = connectionCtx
+        return () => { if (gateCtx === connectionCtx) gateCtx = undefined }
+      })
+    }
+
+    // 一个请求是否来自本机回环。宿主 connection 未就绪时的兜底判据：
+    // 只对本机放行，远程请求仍拒绝，不降低安全边界。
+    const isLoopbackRequest = (req) => {
       try {
-        const scope = webCtx ?? ctx
-        connection = scope.connection ?? scope.get?.('connection')
-          ?? ctx.connection ?? ctx.get?.('connection')
+        const addr = req.socket?.remoteAddress ?? ''
+        return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1'
       } catch {
-        connection = undefined
+        return false
       }
-      if (connection === undefined || typeof connection.requestRejection !== 'function') {
+    }
+
+    const fence = (handler) => async (req, res) => {
+      // ── dsh-go 宿主：路由在进 handler 前已过宿主准入 ─────────────────────
+      // @deepseek-ai/dsh-host-webserver 的 Service.init 命中具名路由时先跑
+      // `await this.dshGoRejectRequest(route, req, res)`（Host/Origin + 凭据 +
+      // 等待 connection 就绪最多 5s）。请求能进到本 handler，就说明它已经
+      // 过了宿主自己的 connection 检查，或被宿主先行 401/503 拦下。
+      // 本插件从未声明 connection（cordis.patch.yml 故意不 inject），于是在
+      // dsh-go 上再查一遍 ctx.get('connection') 恒为 undefined，把已通过准入
+      // 的设置页请求打成 503 connection_unavailable —— 这正是「读取规则失败」
+      // 的根因。宿主既然已经守过，这里直接放行。
+      if (typeof host?.dshGoRouteRejection === 'function') {
+        try {
+          await handler(req, res)
+        } catch (error) {
+          json(res, 500, { ok: false, code: 'internal_error', message: String(error) })
+        }
+        return
+      }
+
+      // ── 其余宿主：自己守 ────────────────────────────────────────────────
+      // 宿主 connection 在 `await BrowserAuth.create` 之后才异步就绪，早于它
+      // 就绪的请求会读到 undefined；这里短暂轮询等待（与宿主 5s 一致），
+      // 而不是立即 503，避免引擎刚启动时的竞态。
+      const resolveConnection = () => {
+        try {
+          const scope = gateCtx ?? webCtx ?? ctx
+          const found = scope.connection ?? scope.get?.('connection')
+            ?? ctx.connection ?? ctx.get?.('connection')
+          return found && (typeof found.requestRejection === 'function' || typeof found.admit === 'function')
+            ? found
+            : undefined
+        } catch {
+          return undefined
+        }
+      }
+      let connection = resolveConnection()
+      for (let waited = 0; waited < 5000 && connection === undefined; waited += 50) {
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        connection = resolveConnection()
+      }
+      if (connection === undefined) {
+        // 拿不到宿主 connection：退到「只允许本机回环」而不是全量拒绝，
+        // 本机 App/浏览器仍能读设置页；非回环请求照旧拒绝。
+        if (isLoopbackRequest(req)) {
+          try {
+            await handler(req, res)
+          } catch (error) {
+            json(res, 500, { ok: false, code: 'internal_error', message: String(error) })
+          }
+          return
+        }
         json(res, 503, { ok: false, code: 'connection_unavailable', message: '宿主 connection 服务不可用，已拒绝该请求' })
         return
       }
       let rejection
       try {
-        rejection = connection.requestRejection(req)
+        if (typeof connection.requestRejection === 'function') {
+          rejection = connection.requestRejection(req)
+        } else {
+          // DSH 0.2.3 起改用 admit：返回字符串=拒绝原因，{allow:false}=拒绝，
+          // true / {allow:true} / undefined=放行。
+          const verdict = connection.admit(req)
+          if (verdict === true || verdict?.allow === true || verdict === undefined) rejection = undefined
+          else rejection = 403
+        }
       } catch {
         rejection = 403
       }
@@ -1678,6 +1754,9 @@ export function apply(ctx, config) {
    */
   function bookkeepingForEdit(previous, body) {
     // 显式要求恢复才恢复；单纯改个唤醒文本不该静默解熔断。
+    // 用户主动暂停/继续：暂停的规则不参与检查，恢复走 active。
+    if (body.paused === true) return 'paused'
+    if (body.paused === false) return 'active'
     if (previous.status === 'tripped') return body.resume === true ? 'active' : 'tripped'
     if (previous.status === 'paused') return body.resume === true ? 'active' : 'paused'
     return 'active'
@@ -2044,6 +2123,10 @@ export function apply(ctx, config) {
         resume: {
           type: 'boolean',
           description: '规则已被熔断或暂停时，传 true 让它恢复运行。',
+        },
+        paused: {
+          type: 'boolean',
+          description: '暂停（true）或继续（false）这条规则；暂停后不参与定时检查，配置保留。',
         },
       },
       output: {
